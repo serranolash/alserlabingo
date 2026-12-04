@@ -58,6 +58,7 @@ model User {
   rocketBets        RocketBet[]          // El Cohete Criollo
   factory           Factory?             // La Fábrica Loca
   metropoliPlayers  MetropoliPlayer[]    // Metrópoli Express
+  minerRuns         MinerRun[]           // Brigada Minera
 
   @@index([role])
 }
@@ -514,4 +515,23 @@ model MetropoliPlan {
   game MetropoliGame @relation(fields: [gameId], references: [id], onDelete: Cascade)
 
   @@index([gameId, turnNumber])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  BRIGADA MINERA: FIEBRE DEL ORO — juego 3D (Three.js) de runner/shooter vertical.
+//  Reutiliza User.points. MinerRun guarda el historial de partidas.
+// =============================================================================
+
+model MinerRun {
+  id           String   @id @default(cuid())
+  userId       String
+  level        Int      @default(1) // nivel alcanzado (1-10)
+  squadSurvived Int     @default(1) // mineros vivos al final
+  bossDefeated Boolean  @default(false) // si venció al Coloso
+  pointsEarned Int      @default(0) // puntos ganados en esta run
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
 }

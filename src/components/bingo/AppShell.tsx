@@ -16,6 +16,9 @@ import { RocketView } from "@/components/cohete/RocketView";
 import { FactoryView } from "@/components/fabrica/FactoryView";
 import { GamesHub } from "@/components/games/GamesHub";
 import { MetropoliView } from "@/components/metropoli/MetropoliView";
+import dynamic from "next/dynamic";
+
+const MinerosGame = dynamic(() => import("@/app/mineros/page"), { ssr: false });
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -81,6 +84,7 @@ export function AppShell() {
         {view === "cohete" && <RocketView />}
         {view === "fabrica" && <FactoryView />}
         {view === "metropoli" && <MetropoliView />}
+        {view === "mineros" && <MinerosGame />}
       </main>
       <BottomNav />
     </div>
