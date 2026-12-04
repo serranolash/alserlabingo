@@ -1,7 +1,16 @@
 "use client";
 // Brigada Minera: Fiebre del Oro — juego 3D con Three.js.
-// Runner/shooter vertical: mineros chibi disparan, golems atacan, portales
-// multiplican, cajas dan oro, jefe final Coloso de Lava. Un solo dedo.
+//
+// JUGABILIDAD REWORKED:
+// - Desliza el dedo izquierda/derecha para mover el escuadrón por 3 carriles.
+// - El escuadrón dispara AUTOMÁTICAMENTE hacia adelante (no hay que tocar para disparar).
+// - Golems enemigos avanzan en horda: si los tocas sin matarlos, pierdes mineros.
+// - Esquiva los BARRILES ROJOS explosivos (no se destruyen a tiros, hay que esquivarlos).
+// - Dispara y destruye CRISTALES VERDES para multiplicar mineros (+2, +3).
+// - Dispara y destruye BARRILES DORADOS para puntos bonus + power-up de disparo triple.
+// - Cada 30s sube el nivel: más enemigos, más rápido, más caótico.
+// - Al nivel 5 aparece el COLOSO DE LAVA (jefe final) con barra de vida gigante.
+// - Vibración en: impacto de bala, minero perdido, power-up, jefe derrotado.
 import { useEffect, useRef, useState, useCallback } from "react";
 import { apiFetch, useApp } from "@/lib/store";
 import { Button } from "@/components/ui/button";
@@ -10,459 +19,474 @@ import { toast } from "sonner";
 import { ArrowLeft, Gift, Pickaxe, Zap } from "lucide-react";
 import * as THREE from "three";
 
+const LANES = [-1.5, 0, 1.5]; // 3 carriles
+
+interface Enemy { mesh: THREE.Group; hp: number; lane: number; type: "golem" | "barrel_red"; }
+interface Crystal { mesh: THREE.Mesh; value: number; lane: number; type: "multiply" | "gold" | "triple"; }
+interface Bullet { mesh: THREE.Mesh; }
+interface Particle { mesh: THREE.Mesh; vy: number; vx: number; life: number; maxLife: number; }
+
 export default function MinerosPage() {
   const { user, setView, refreshPoints } = useApp();
   const mountRef = useRef<HTMLDivElement>(null);
-  const [gameState, setGameState] = useState<"menu" | "playing" | "paused" | "dead" | "boss" | "won">("menu");
-  const [hud, setHud] = useState({ miners: 5, points: 0, progress: 0, level: 1 });
+  const [gameState, setGameState] = useState<"menu" | "playing" | "paused" | "dead" | "won">("menu");
+  const [hud, setHud] = useState({ miners: 3, points: 0, level: 1, bossHp: -1 });
   const [points, setPoints] = useState(user?.points ?? 0);
-  const sceneRef = useRef<THREE.Scene | null>(null);
-  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
-  const animRef = useRef<number>(0);
-  const gameDataRef = useRef({
-    miners: 5,
-    points: 0,
-    progress: 0,
-    level: 1,
-    squadX: 0,
-    enemies: [] as Enemy[],
-    bullets: [] as Bullet[],
-    portals: [] as Portal[],
-    crates: [] as Crate[],
-    boss: null as Boss | null,
-    bossPhase: false,
-    lastSpawn: 0,
-    lastShot: 0,
-    fireRate: 300,
-    speed: 0.015,
-    alive: true,
-    started: 0,
+  const gameRef = useRef({
+    miners: 3, points: 0, level: 1, currentLane: 1,
+    squadX: 0, targetX: 0, alive: true, started: 0,
+    fireRate: 400, lastShot: 0, tripleShot: false, tripleUntil: 0,
+    enemies: [] as Enemy[], crystals: [] as Crystal[], bullets: [] as Bullet[],
+    particles: [] as Particle[], boss: null as null | { mesh: THREE.Group; hp: number; maxHp: number; phase: number; hitFlash: number },
+    lastSpawn: 0, spawnInterval: 1500, speed: 0.04, gameTime: 0,
     audioCtx: null as AudioContext | null,
+    scene: null as null | THREE.Scene,
+    camera: null as null | THREE.PerspectiveCamera,
+    renderer: null as null | THREE.WebGLRenderer,
+    squad: [] as THREE.Group[],
+    squadGroup: null as null | THREE.Group,
+    animId: 0,
+    onResize: null as null | (() => void),
+    onMove: null as null | ((x: number) => void),
   });
 
-  // Types
-  interface Enemy { mesh: THREE.Group; hp: number; speed: number; }
-  interface Bullet { mesh: THREE.Mesh; vy: number; }
-  interface Portal { mesh: THREE.Mesh; value: number; isPositive: boolean; lane: number; }
-  interface Crate { mesh: THREE.Mesh; value: number; }
-  interface Boss { mesh: THREE.Group; hp: number; maxHp: number; phase: number; }
-
-  // Audio helpers
-  const playShot = useCallback(() => {
-    const ctx = gameDataRef.current.audioCtx;
+  // ── Audio ──────────────────────────────────────────────────────────────
+  const initAudio = () => {
+    const g = gameRef.current;
+    if (!g.audioCtx && typeof window !== "undefined" && "AudioContext" in window) {
+      g.audioCtx = new AudioContext();
+    }
+  };
+  const sfx = (type: "shot" | "hit" | "coin" | "explode" | "powerup" | "boss" | "win" | "lose") => {
+    const ctx = gameRef.current.audioCtx;
     if (!ctx) return;
-    const o = ctx.createOscillator(); const g = ctx.createGain();
-    o.connect(g); g.connect(ctx.destination);
-    o.frequency.value = 800; o.type = "square";
-    g.gain.setValueAtTime(0.08, ctx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.08);
-    o.start(); o.stop(ctx.currentTime + 0.08);
-  }, []);
-
-  const playCoin = useCallback(() => {
-    const ctx = gameDataRef.current.audioCtx;
-    if (!ctx) return;
-    [1000, 1400].forEach((f, i) => {
-      const o = ctx.createOscillator(); const g = ctx.createGain();
-      o.connect(g); g.connect(ctx.destination);
-      o.frequency.value = f;
-      g.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.05);
-      g.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + i * 0.05 + 0.01);
-      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.05 + 0.15);
-      o.start(ctx.currentTime + i * 0.05); o.stop(ctx.currentTime + i * 0.05 + 0.15);
-    });
-  }, []);
-
-  const playExplosion = useCallback(() => {
-    const ctx = gameDataRef.current.audioCtx;
-    if (!ctx) return;
-    const o = ctx.createOscillator(); const g = ctx.createGain();
-    o.connect(g); g.connect(ctx.destination);
-    o.type = "sawtooth"; o.frequency.setValueAtTime(300, ctx.currentTime);
-    o.frequency.exponentialRampToValueAtTime(30, ctx.currentTime + 0.3);
-    g.gain.setValueAtTime(0.15, ctx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
-    o.start(); o.stop(ctx.currentTime + 0.3);
-  }, []);
-
-  const playFanfare = useCallback(() => {
-    const ctx = gameDataRef.current.audioCtx;
-    if (!ctx) return;
-    [523, 659, 784, 1047].forEach((f, i) => {
-      const o = ctx.createOscillator(); const g = ctx.createGain();
-      o.connect(g); g.connect(ctx.destination);
-      o.frequency.value = f;
-      g.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.12);
-      g.gain.exponentialRampToValueAtTime(0.15, ctx.currentTime + i * 0.12 + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.12 + 0.3);
-      o.start(ctx.currentTime + i * 0.12); o.stop(ctx.currentTime + i * 0.12 + 0.3);
-    });
-  }, []);
-
+    const play = (freq: number, dur: number, vol: number, wave: OscillatorType = "sine", slide?: number) => {
+      const o = ctx.createOscillator(); const gn = ctx.createGain();
+      o.connect(gn); gn.connect(ctx.destination);
+      o.type = wave; o.frequency.setValueAtTime(freq, ctx.currentTime);
+      if (slide) o.frequency.exponentialRampToValueAtTime(slide, ctx.currentTime + dur);
+      gn.gain.setValueAtTime(vol, ctx.currentTime);
+      gn.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
+      o.start(); o.stop(ctx.currentTime + dur);
+    };
+    switch (type) {
+      case "shot": play(900, 0.06, 0.05, "square", 1200); break;
+      case "hit": play(400, 0.1, 0.08, "sawtooth", 100); break;
+      case "coin": play(1200, 0.08, 0.1, "sine"); setTimeout(() => play(1600, 0.12, 0.1, "sine"), 60); break;
+      case "explode": play(200, 0.4, 0.15, "sawtooth", 20); break;
+      case "powerup": [600, 800, 1000, 1200].forEach((f, i) => setTimeout(() => play(f, 0.1, 0.1, "sine"), i * 50)); break;
+      case "boss": play(80, 0.8, 0.2, "sawtooth", 40); break;
+      case "win": [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => play(f, 0.2, 0.12, "sine"), i * 100)); break;
+      case "lose": play(300, 0.6, 0.15, "sawtooth", 50); break;
+    }
+  };
   const vibrate = (p: number | number[]) => {
     if (typeof navigator !== "undefined" && "vibrate" in navigator) { try { navigator.vibrate(p); } catch {} }
   };
 
-  // Crear minero chibi 3D
-  const createMiner = (scene: THREE.Scene) => {
-    const group = new THREE.Group();
-    // Cuerpo (traje azul eléctrico)
-    const body = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.3, 0.5, 4, 8),
-      new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.3, metalness: 0.2 }),
-    );
-    body.position.y = 0.5;
-    group.add(body);
-    // Cabeza
-    const head = new THREE.Mesh(
-      new THREE.SphereGeometry(0.22, 8, 8),
-      new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.4 }),
-    );
-    head.position.y = 1.05;
-    group.add(head);
-    // Casco amarillo
-    const helmet = new THREE.Mesh(
-      new THREE.SphereGeometry(0.25, 8, 6, 0, Math.PI * 2, 0, Math.PI / 2),
-      new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.2, metalness: 0.5 }),
-    );
-    helmet.position.y = 1.1;
-    group.add(helmet);
-    // Linterna frontal
-    const light = new THREE.Mesh(
-      new THREE.SphereGeometry(0.05, 4, 4),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffff00, emissiveIntensity: 2 }),
-    );
-    light.position.set(0, 1.1, 0.22);
-    group.add(light);
-    // Cañón de plasma
-    const gun = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.08, 0.4, 6),
-      new THREE.MeshStandardMaterial({ color: 0x06b6d4, emissive: 0x0891b2, emissiveIntensity: 0.3 }),
-    );
-    gun.rotation.x = Math.PI / 2;
-    gun.position.set(0, 0.6, 0.3);
-    group.add(gun);
-    group.castShadow = true;
-    scene.add(group);
-    return group;
+  // ── Crear minero chibi 3D ──────────────────────────────────────────────
+  const makeMiner = (scene: THREE.Scene) => {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.25, 0.4, 4, 8),
+      new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.3, metalness: 0.3 }));
+    body.position.y = 0.4; g.add(body);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 12),
+      new THREE.MeshStandardMaterial({ color: 0xfde68a, roughness: 0.4 }));
+    head.position.y = 0.8; g.add(head);
+    const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.15, metalness: 0.7 }));
+    helmet.position.y = 0.82; g.add(helmet);
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.04, 6, 6),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffff00, emissiveIntensity: 3 }));
+    lamp.position.set(0, 0.85, 0.18); g.add(lamp);
+    const gun = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.35, 8),
+      new THREE.MeshStandardMaterial({ color: 0x06b6d4, emissive: 0x0891b2, emissiveIntensity: 0.4, metalness: 0.5 }));
+    gun.rotation.x = Math.PI / 2; gun.position.set(0, 0.5, 0.25); g.add(gun);
+    g.traverse((o) => { if (o instanceof THREE.Mesh) { o.castShadow = true; } });
+    scene.add(g);
+    return g;
   };
 
-  // Crear golem enemigo
-  const createGolem = (scene: THREE.Scene) => {
-    const group = new THREE.Group();
-    const body = new THREE.Mesh(
-      new THREE.DodecahedronGeometry(0.4),
-      new THREE.MeshStandardMaterial({ color: 0x44403c, roughness: 0.8, flatShading: true }),
-    );
-    body.position.y = 0.4;
-    group.add(body);
-    // Cristal morado
-    const crystal = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.15),
-      new THREE.MeshStandardMaterial({ color: 0xa855f7, emissive: 0x7c3aed, emissiveIntensity: 0.5, transparent: true, opacity: 0.8 }),
-    );
-    crystal.position.y = 0.7;
-    group.add(crystal);
-    group.castShadow = true;
-    scene.add(group);
-    return group;
+  // ── Crear golem enemigo ─────────────────────────────────────────────────
+  const makeGolem = (scene: THREE.Scene) => {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.DodecahedronGeometry(0.35),
+      new THREE.MeshStandardMaterial({ color: 0x44403c, roughness: 0.9, flatShading: true }));
+    body.position.y = 0.35; g.add(body);
+    const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.12),
+      new THREE.MeshStandardMaterial({ color: 0xa855f7, emissive: 0x7c3aed, emissiveIntensity: 0.8, transparent: true, opacity: 0.85 }));
+    crystal.position.y = 0.65; g.add(crystal);
+    const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.04, 4, 4),
+      new THREE.MeshStandardMaterial({ color: 0xff0000, emissive: 0xff0000, emissiveIntensity: 2 }));
+    eyeL.position.set(-0.1, 0.4, 0.3); g.add(eyeL);
+    const eyeR = eyeL.clone(); eyeR.position.x = 0.1; g.add(eyeR);
+    g.traverse((o) => { if (o instanceof THREE.Mesh) o.castShadow = true; });
+    scene.add(g);
+    return g;
   };
 
-  // Crear Coloso (jefe)
-  const createColossus = (scene: THREE.Scene) => {
-    const group = new THREE.Group();
-    // Cuerpo gigante de lava
-    const body = new THREE.Mesh(
-      new THREE.SphereGeometry(2, 12, 12),
-      new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xb91c1c, emissiveIntensity: 0.4, roughness: 0.3 }),
-    );
-    body.position.y = 2;
-    group.add(body);
-    // Cristales
-    for (let i = 0; i < 6; i++) {
-      const c = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.4),
-        new THREE.MeshStandardMaterial({ color: 0xa855f7, emissive: 0x7c3aed, emissiveIntensity: 0.6 }),
-      );
-      const angle = (i / 6) * Math.PI * 2;
-      c.position.set(Math.cos(angle) * 1.8, 2 + Math.sin(angle) * 1.5, Math.sin(angle) * 1.8);
-      group.add(c);
+  // ── Crear barril rojo (obstáculo, NO se puede destruir) ─────────────────
+  const makeRedBarrel = (scene: THREE.Scene) => {
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 0.6, 8),
+      new THREE.MeshStandardMaterial({ color: 0xdc2626, emissive: 0x991b1b, emissiveIntensity: 0.3, roughness: 0.4 }));
+    mesh.position.y = 0.3; mesh.castShadow = true;
+    scene.add(mesh);
+    return mesh;
+  };
+
+  // ── Crear cristal verde (multiplicador) ─────────────────────────────────
+  const makeGreenCrystal = (scene: THREE.Scene, value: number) => {
+    const mesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.3),
+      new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x16a34a, emissiveIntensity: 0.6, transparent: true, opacity: 0.85, roughness: 0.1 }));
+    mesh.castShadow = true; scene.add(mesh);
+    // Texto del valor como sprite
+    const canvas = document.createElement("canvas");
+    canvas.width = 128; canvas.height = 64;
+    const cx = canvas.getContext("2d")!;
+    cx.fillStyle = "#22c55e"; cx.font = "bold 40px Arial"; cx.textAlign = "center";
+    cx.fillText(value > 1 ? `+${value}` : `x${value}`, 64, 44);
+    const tex = new THREE.CanvasTexture(canvas);
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
+    sprite.position.y = 0.8; sprite.scale.set(0.8, 0.4, 1);
+    mesh.add(sprite);
+    return mesh;
+  };
+
+  // ── Crear barril dorado (puntos + power-up) ─────────────────────────────
+  const makeGoldBarrel = (scene: THREE.Scene, value: number) => {
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 0.6, 8),
+      new THREE.MeshStandardMaterial({ color: 0xfbbf24, metalness: 0.8, roughness: 0.15, emissive: 0xf59e0b, emissiveIntensity: 0.4 }));
+    mesh.position.y = 0.3; mesh.castShadow = true; scene.add(mesh);
+    const canvas = document.createElement("canvas");
+    canvas.width = 128; canvas.height = 64;
+    const cx = canvas.getContext("2d")!;
+    cx.fillStyle = "#fbbf24"; cx.font = "bold 36px Arial"; cx.textAlign = "center";
+    cx.fillText(`+${value}`, 64, 44);
+    const tex = new THREE.CanvasTexture(canvas);
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
+    sprite.position.y = 0.8; sprite.scale.set(0.8, 0.4, 1);
+    mesh.add(sprite);
+    return mesh;
+  };
+
+  // ── Crear Coloso (jefe) ─────────────────────────────────────────────────
+  const makeColossus = (scene: THREE.Scene) => {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.SphereGeometry(1.5, 16, 16),
+      new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xb91c1c, emissiveIntensity: 0.5, roughness: 0.25 }));
+    body.position.y = 1.5; g.add(body);
+    // Múltiples cristales orbitando
+    for (let i = 0; i < 8; i++) {
+      const c = new THREE.Mesh(new THREE.OctahedronGeometry(0.3),
+        new THREE.MeshStandardMaterial({ color: 0xa855f7, emissive: 0x7c3aed, emissiveIntensity: 0.8 }));
+      const angle = (i / 8) * Math.PI * 2;
+      c.position.set(Math.cos(angle) * 1.3, 1.5 + Math.sin(angle * 2) * 0.8, Math.sin(angle) * 1.3);
+      g.add(c);
     }
+    // Ojos brillantes
+    [-0.4, 0.4].forEach((x) => {
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.15, 8, 8),
+        new THREE.MeshStandardMaterial({ color: 0xffff00, emissive: 0xffff00, emissiveIntensity: 3 }));
+      eye.position.set(x, 1.8, 1.3); g.add(eye);
+    });
     // Brazos
     [-1, 1].forEach((side) => {
-      const arm = new THREE.Mesh(
-        new THREE.CapsuleGeometry(0.3, 1.2, 4, 8),
-        new THREE.MeshStandardMaterial({ color: 0x991b1b, roughness: 0.4 }),
-      );
-      arm.position.set(side * 1.8, 1.5, 0);
-      arm.rotation.z = side * 0.3;
-      group.add(arm);
+      const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.25, 1, 4, 8),
+        new THREE.MeshStandardMaterial({ color: 0x991b1b, roughness: 0.4 }));
+      arm.position.set(side * 1.5, 1.2, 0); arm.rotation.z = side * 0.4; g.add(arm);
     });
-    group.position.z = -12;
-    group.position.y = 0;
-    group.scale.set(1, 1, 1);
-    scene.add(group);
-    return group;
+    g.position.z = -10; g.traverse((o) => { if (o instanceof THREE.Mesh) o.castShadow = true; });
+    scene.add(g);
+    return g;
   };
 
-  // Escena principal Three.js
-  const initScene = useCallback(() => {
-    if (!mountRef.current) return;
+  // ── Partículas de explosión ─────────────────────────────────────────────
+  const spawnExplosion = (scene: THREE.Scene, x: number, y: number, z: number, color: number, count: number = 8) => {
+    const g = gameRef.current;
+    for (let i = 0; i < count; i++) {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 0.08),
+        new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.8 }));
+      mesh.position.set(x, y, z);
+      scene.add(mesh);
+      g.particles.push({
+        mesh, vy: 0.02 + Math.random() * 0.04,
+        vx: (Math.random() - 0.5) * 0.06,
+        life: 0, maxLife: 30 + Math.random() * 20,
+      });
+    }
+  };
+
+  // ── Game loop ───────────────────────────────────────────────────────────
+  const startGame = useCallback(() => {
+    const g = gameRef.current;
     const mount = mountRef.current;
-    const width = mount.clientWidth;
-    const height = mount.clientHeight;
+    if (!mount) return;
 
+    // Limpiar escena anterior si existe
+    if (g.renderer) {
+      cancelAnimationFrame(g.animId);
+      if (mount.contains(g.renderer.domElement)) mount.removeChild(g.renderer.domElement);
+      g.renderer.dispose();
+    }
+
+    initAudio();
+    const W = mount.clientWidth; const H = mount.clientHeight;
+
+    // Escena
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x0a0e1a);
-    scene.fog = new THREE.Fog(0x0a0e1a, 8, 25);
+    scene.background = new THREE.Color(0x0c1322);
+    scene.fog = new THREE.Fog(0x0c1322, 10, 30);
+    g.scene = scene;
 
-    const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 100);
-    camera.position.set(0, 4, 6);
-    camera.lookAt(0, 1, -2);
+    const camera = new THREE.PerspectiveCamera(55, W / H, 0.1, 100);
+    camera.position.set(0, 5, 7); camera.lookAt(0, 0.5, -3);
+    g.camera = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
-    renderer.setSize(width, height);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(W, H);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.3;
     mount.appendChild(renderer.domElement);
+    g.renderer = renderer;
 
     // Luces
-    const ambient = new THREE.AmbientLight(0x4a5a7a, 0.5);
-    scene.add(ambient);
-    const dirLight = new THREE.DirectionalLight(0xfff0d0, 1.2);
-    dirLight.position.set(5, 10, 5);
-    dirLight.castShadow = true;
-    dirLight.shadow.mapSize.width = 1024;
-    dirLight.shadow.mapSize.height = 1024;
-    scene.add(dirLight);
-    const pointLight = new THREE.PointLight(0x06b6d4, 1, 15);
-    pointLight.position.set(0, 3, 0);
-    scene.add(pointLight);
+    scene.add(new THREE.AmbientLight(0x556688, 0.6));
+    const dir = new THREE.DirectionalLight(0xfff0d0, 1.5);
+    dir.position.set(3, 10, 5); dir.castShadow = true;
+    dir.shadow.mapSize.set(2048, 2048);
+    dir.shadow.camera.left = -5; dir.shadow.camera.right = 5;
+    dir.shadow.camera.top = 10; dir.shadow.camera.bottom = -5;
+    scene.add(dir);
+    const cyan = new THREE.PointLight(0x06b6d4, 2, 12);
+    cyan.position.set(0, 3, 2); scene.add(cyan);
+    const gold = new THREE.PointLight(0xfbbf24, 1, 8);
+    gold.position.set(0, 2, -3); scene.add(gold);
 
-    // Puente (plano alargado)
-    const bridgeGeo = new THREE.PlaneGeometry(4, 30, 4, 30);
-    const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.8 });
-    const bridge = new THREE.Mesh(bridgeGeo, bridgeMat);
-    bridge.rotation.x = -Math.PI / 2;
-    bridge.position.z = -10;
-    bridge.receiveShadow = true;
-    scene.add(bridge);
-    // Barandas
-    [-2, 2].forEach((x) => {
-      const rail = new THREE.Mesh(
-        new THREE.BoxGeometry(0.1, 0.3, 30),
-        new THREE.MeshStandardMaterial({ color: 0x52525b, metalness: 0.6, roughness: 0.3 }),
-      );
-      rail.position.set(x, 0.15, -10);
-      scene.add(rail);
+    // Puente (camino)
+    const bridge = new THREE.Mesh(
+      new THREE.PlaneGeometry(5, 40),
+      new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.85 }),
+    );
+    bridge.rotation.x = -Math.PI / 2; bridge.position.z = -15;
+    bridge.receiveShadow = true; scene.add(bridge);
+    // Líneas de carril
+    [-0.75, 0.75].forEach((x) => {
+      const line = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 40),
+        new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xf59e0b, emissiveIntensity: 0.3 }));
+      line.rotation.x = -Math.PI / 2; line.position.set(x, 0.01, -15); scene.add(line);
     });
-
-    // Estrellas en el fondo (cañón)
-    for (let i = 0; i < 40; i++) {
-      const star = new THREE.Mesh(
-        new THREE.SphereGeometry(0.05, 4, 4),
-        new THREE.MeshBasicMaterial({ color: 0xffffff }),
-      );
-      star.position.set((Math.random() - 0.5) * 20, Math.random() * 8 + 2, -Math.random() * 20 - 5);
-      scene.add(star);
+    // Barandas
+    [-2.5, 2.5].forEach((x) => {
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.4, 40),
+        new THREE.MeshStandardMaterial({ color: 0x4a5568, metalness: 0.7, roughness: 0.3 }));
+      rail.position.set(x, 0.2, -15); scene.add(rail);
+    });
+    // Estrellas fondo
+    for (let i = 0; i < 50; i++) {
+      const s = new THREE.Mesh(new THREE.SphereGeometry(0.04, 4, 4),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 + Math.random() * 0.5 }));
+      s.position.set((Math.random() - 0.5) * 30, Math.random() * 10 + 3, -Math.random() * 25 - 5);
+      scene.add(s);
     }
 
-    sceneRef.current = scene;
-    rendererRef.current = renderer;
+    // Reset game state
+    g.miners = 3; g.points = 0; g.level = 1; g.currentLane = 1;
+    g.squadX = 0; g.targetX = 0; g.alive = true; g.started = Date.now();
+    g.fireRate = 400; g.lastShot = 0; g.tripleShot = false; g.tripleUntil = 0;
+    g.enemies = []; g.crystals = []; g.bullets = []; g.particles = [];
+    g.boss = null; g.lastSpawn = 0; g.spawnInterval = 1500; g.speed = 0.04; g.gameTime = 0;
 
-    // Resize handler
+    // Escuadrón
+    g.squad = [];
+    g.squadGroup = new THREE.Group();
+    for (let i = 0; i < 3; i++) {
+      const m = makeMiner(scene);
+      m.position.set((i - 1) * 0.35, 0, 4);
+      g.squad.push(m); g.squadGroup.add(m);
+    }
+    scene.add(g.squadGroup);
+
+    setGameState("playing");
+    setHud({ miners: 3, points: 0, level: 1, bossHp: -1 });
+
+    // Input
+    const onMove = (clientX: number) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const normalized = (clientX - rect.left) / rect.width;
+      const lane = normalized < 0.33 ? 0 : normalized > 0.66 ? 2 : 1;
+      g.currentLane = lane; g.targetX = LANES[lane];
+    };
+    g.onMove = onMove;
+    const onMouse = (e: MouseEvent) => onMove(e.clientX);
+    const onTouch = (e: TouchEvent) => { if (e.touches[0]) onMove(e.touches[0].clientX); };
+    renderer.domElement.addEventListener("mousemove", onMouse);
+    renderer.domElement.addEventListener("touchmove", onTouch, { passive: true });
+    renderer.domElement.addEventListener("touchstart", onTouch, { passive: true });
+
     const onResize = () => {
       const w = mount.clientWidth; const h = mount.clientHeight;
       camera.aspect = w / h; camera.updateProjectionMatrix();
       renderer.setSize(w, h);
     };
+    g.onResize = onResize;
     window.addEventListener("resize", onResize);
 
-    return { scene, camera, renderer, onResize };
-  }, []);
-
-  // Game loop
-  const startGame = useCallback(() => {
-    const ctx = initScene();
-    if (!ctx) return;
-    const { scene, camera, renderer, onResize } = ctx;
-    const gd = gameDataRef.current;
-    gd.miners = 5; gd.points = 0; gd.progress = 0; gd.level = 1;
-    gd.squadX = 0; gd.enemies = []; gd.bullets = []; gd.portals = [];
-    gd.crates = []; gd.boss = null; gd.bossPhase = false;
-    gd.lastSpawn = 0; gd.lastShot = 0; gd.fireRate = 300;
-    gd.speed = 0.015; gd.alive = true; gd.started = Date.now();
-    gd.audioCtx = typeof window !== "undefined" && "AudioContext" in window ? new AudioContext() : null;
-
-    setGameState("playing");
-    setHud({ miners: 5, points: 0, progress: 0, level: 1 });
-
-    // Escuadrón inicial (5 mineros)
-    const squad: THREE.Group[] = [];
-    for (let i = 0; i < 5; i++) {
-      const m = createMiner(scene);
-      m.position.set((i - 2) * 0.4, 0, 3);
-      squad.push(m);
-    }
-    const squadGroup = new THREE.Group();
-    squad.forEach((m) => squadGroup.add(m));
-    scene.add(squadGroup);
-
-    // Input: mouse/touch horizontal
-    let targetX = 0;
-    const onMove = (clientX: number) => {
-      const rect = renderer.domElement.getBoundingClientRect();
-      targetX = ((clientX - rect.left) / rect.width - 0.5) * 3.5;
-    };
-    const onMouseMove = (e: MouseEvent) => onMove(e.clientX);
-    const onTouchMove = (e: TouchEvent) => { if (e.touches[0]) onMove(e.touches[0].clientX); };
-    renderer.domElement.addEventListener("mousemove", onMouseMove);
-    renderer.domElement.addEventListener("touchmove", onTouchMove, { passive: true });
-
-    // Spawn de enemigos/portales/cajas
-    const spawnEntity = (z: number) => {
-      if (gd.bossPhase) return;
+    // ── Spawn ──────────────────────────────────────────────────────────────
+    const spawn = () => {
+      if (g.boss) return;
+      const lane = Math.floor(Math.random() * 3);
+      const z = -12;
       const r = Math.random();
-      const lane = (Math.random() - 0.5) * 3;
-      if (r < 0.5) {
+      if (r < 0.45) {
         // Golem
-        const mesh = createGolem(scene);
-        mesh.position.set(lane, 0, z);
-        gd.enemies.push({ mesh, hp: 1 + Math.floor(gd.level / 3), speed: gd.speed + Math.random() * 0.005 });
-      } else if (r < 0.75) {
-        // Portal multiplicador
-        const isPositive = Math.random() > 0.4;
-        const values = isPositive ? [5, 10, 2, 3] : [-10, -25, 2];
-        const val = values[Math.floor(Math.random() * values.length)];
-        const color = isPositive ? (val >= 10 ? 0x22c55e : 0x06b6d4) : 0xef4444;
-        const geo = new THREE.PlaneGeometry(1, 1.2);
-        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.6, emissive: color, emissiveIntensity: 0.5, side: THREE.DoubleSide });
-        const mesh = new THREE.Mesh(geo, mat);
-        mesh.position.set(lane, 1, z);
-        scene.add(mesh);
-        gd.portals.push({ mesh, value: val, isPositive, lane });
+        const mesh = makeGolem(scene);
+        mesh.position.set(LANES[lane], 0, z);
+        g.enemies.push({ mesh, hp: 1 + Math.floor(g.level / 2), lane, type: "golem" });
+      } else if (r < 0.65) {
+        // Barril rojo (obstáculo, esquivar)
+        const mesh = makeRedBarrel(scene);
+        mesh.position.set(LANES[lane], 0, z);
+        g.enemies.push({ mesh: mesh as unknown as THREE.Group, hp: 999, lane, type: "barrel_red" });
+      } else if (r < 0.85) {
+        // Cristal verde (multiplicar)
+        const val = Math.random() > 0.5 ? 2 : 3;
+        const mesh = makeGreenCrystal(scene, val);
+        mesh.position.set(LANES[lane], 0.3, z);
+        g.crystals.push({ mesh, value: val, lane, type: "multiply" });
       } else {
-        // Caja de oro
-        const val = [50, 150, 300][Math.floor(Math.random() * 3)];
-        const mesh = new THREE.Mesh(
-          new THREE.BoxGeometry(0.5, 0.5, 0.5),
-          new THREE.MeshStandardMaterial({ color: 0xfbbf24, metalness: 0.7, roughness: 0.2, emissive: 0xf59e0b, emissiveIntensity: 0.3 }),
-        );
-        mesh.position.set(lane, 0.25, z);
-        mesh.castShadow = true;
-        scene.add(mesh);
-        gd.crates.push({ mesh, value: val });
+        // Barril dorado (puntos + power-up)
+        const val = [50, 100, 200][Math.floor(Math.random() * 3)];
+        const mesh = makeGoldBarrel(scene, val);
+        mesh.position.set(LANES[lane], 0, z);
+        g.crystals.push({ mesh, value: val, lane, type: "gold" });
       }
     };
 
-    // Disparar
-    const shoot = () => {
-      const now = Date.now();
-      if (now - gd.lastShot < gd.fireRate) return;
-      gd.lastShot = now;
-      playShot();
-      squad.forEach((m) => {
-        const bullet = new THREE.Mesh(
-          new THREE.SphereGeometry(0.08, 6, 6),
-          new THREE.MeshStandardMaterial({ color: 0x06b6d4, emissive: 0x0891b2, emissiveIntensity: 1 }),
-        );
-        bullet.position.copy(m.position);
-        bullet.position.y = 0.8;
-        bullet.position.z = m.position.z - 0.3;
-        scene.add(bullet);
-        gd.bullets.push({ mesh: bullet, vy: -0.3 });
+    // ── Disparar ───────────────────────────────────────────────────────────
+    const shoot = (now: number) => {
+      if (now - g.lastShot < g.fireRate) return;
+      g.lastShot = now;
+      sfx("shot");
+      g.squad.forEach((m) => {
+        const makeBullet = (offsetX: number) => {
+          const b = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 8),
+            new THREE.MeshStandardMaterial({ color: 0x06b6d4, emissive: 0x22d3ee, emissiveIntensity: 2 }));
+          b.position.copy(m.position);
+          b.position.x += offsetX; b.position.y = 0.6; b.position.z -= 0.3;
+          scene.add(b);
+          g.bullets.push({ mesh: b });
+        };
+        makeBullet(0);
+        if (g.tripleShot && now < g.tripleUntil) { makeBullet(-0.2); makeBullet(0.2); }
       });
     };
 
-    // Boss phase
+    // ── Boss ───────────────────────────────────────────────────────────────
     const startBoss = () => {
-      gd.bossPhase = true;
-      setGameState("boss");
-      const bossMesh = createColossus(scene);
-      gd.boss = { mesh: bossMesh, hp: 50 + gd.level * 10, maxHp: 50 + gd.level * 10, phase: 0 };
+      if (g.boss) return;
+      sfx("boss"); vibrate([100, 50, 100, 50, 200]);
+      const mesh = makeColossus(scene);
+      g.boss = { mesh, hp: 80 + g.level * 20, maxHp: 80 + g.level * 20, phase: 0, hitFlash: 0 };
+      setGameState(prev => prev === "playing" ? "playing" : prev);
     };
 
-    // Game over
-    const gameOver = (won: boolean) => {
-      gd.alive = false;
+    // ── Game over ──────────────────────────────────────────────────────────
+    const endGame = (won: boolean) => {
+      g.alive = false;
       setGameState(won ? "won" : "dead");
-      if (won) { playFanfare(); vibrate([100, 50, 100, 50, 200]); }
-      else { playExplosion(); vibrate(300); }
-      // Enviar resultado al servidor
+      if (won) { sfx("win"); vibrate([80, 40, 80, 40, 80, 40, 200]); }
+      else { sfx("lose"); vibrate(400); }
       apiFetch("/api/mineros/complete", {
         method: "POST",
-        body: JSON.stringify({
-          level: gd.level,
-          squadSurvived: gd.miners,
-          bossDefeated: won,
-        }),
+        body: JSON.stringify({ level: g.level, squadSurvived: g.miners, bossDefeated: won }),
       }).then((d: { points: number; awarded: number }) => {
-        setPoints(d.points);
-        refreshPoints(d.points);
+        setPoints(d.points); refreshPoints(d.points);
         toast.success(`¡+${d.awarded} puntos! Total: ${d.points}`);
       }).catch(() => {});
     };
 
-    // Animation loop
-    const animate = () => {
-      if (!gd.alive) { animRef.current = requestAnimationFrame(animate); return; }
+    // ── Animation loop ─────────────────────────────────────────────────────
+    const tick = () => {
+      if (!g.alive) { g.animId = requestAnimationFrame(tick); return; }
       const now = Date.now();
+      g.gameTime = (now - g.started) / 1000;
 
-      // Mover escuadrón suavemente
-      gd.squadX += (targetX - gd.squadX) * 0.15;
-      squadGroup.position.x = gd.squadX;
+      // Mover escuadrón suavemente al carril objetivo
+      g.squadX += (g.targetX - g.squadX) * 0.18;
+      g.squadGroup.position.x = g.squadX;
 
-      // Rotar mineros (animación idle)
-      squad.forEach((m, i) => {
-        m.rotation.y = Math.sin(now * 0.003 + i) * 0.3;
-        m.position.y = Math.abs(Math.sin(now * 0.005 + i)) * 0.1;
+      // Animar mineros (idle bob + rotation)
+      g.squad.forEach((m, i) => {
+        m.position.y = Math.abs(Math.sin(now * 0.005 + i * 0.5)) * 0.08;
+        m.rotation.y = Math.sin(now * 0.003 + i) * 0.15;
       });
 
-      // Disparar automático
-      shoot();
+      // Disparar
+      shoot(now);
 
       // Mover balas
-      gd.bullets = gd.bullets.filter((b) => {
-        b.mesh.position.z += b.vy;
+      g.bullets = g.bullets.filter((b) => {
+        b.mesh.position.z -= 0.5;
         if (b.mesh.position.z < -15) { scene.remove(b.mesh); return false; }
-        // Colisión con enemigos
-        for (let i = 0; i < gd.enemies.length; i++) {
-          const e = gd.enemies[i];
-          if (Math.abs(b.mesh.position.z - e.mesh.position.z) < 0.5 && Math.abs(b.mesh.position.x - e.mesh.position.x) < 0.5) {
+        // Hit golem
+        for (let i = 0; i < g.enemies.length; i++) {
+          const e = g.enemies[i];
+          if (e.type === "barrel_red") continue; // barriles rojos no se destruyen
+          if (Math.abs(b.mesh.position.z - e.mesh.position.z) < 0.4 &&
+              Math.abs(b.mesh.position.x - e.mesh.position.x) < 0.4) {
             e.hp--;
             scene.remove(b.mesh);
+            sfx("hit"); vibrate(15);
+            spawnExplosion(scene, b.mesh.position.x, b.mesh.position.y, b.mesh.position.z, 0x06b6d4, 3);
             if (e.hp <= 0) {
               scene.remove(e.mesh);
-              gd.enemies.splice(i, 1);
-              playExplosion();
-              vibrate(20);
-              gd.points += 5;
+              g.enemies.splice(i, 1);
+              sfx("explode"); vibrate(30);
+              spawnExplosion(scene, e.mesh.position.x, 0.4, e.mesh.position.z, 0xa855f7, 10);
+              g.points += 10;
             }
             return false;
           }
         }
-        // Colisión con cajas
-        for (let i = 0; i < gd.crates.length; i++) {
-          const c = gd.crates[i];
-          if (Math.abs(b.mesh.position.z - c.mesh.position.z) < 0.5 && Math.abs(b.mesh.position.x - c.mesh.position.x) < 0.5) {
-            scene.remove(c.mesh);
-            gd.crates.splice(i, 1);
-            playCoin();
-            vibrate(30);
-            gd.points += c.value;
-            gd.fireRate = Math.max(120, gd.fireRate - 20); // más rápido
+        // Hit cristal verde
+        for (let i = 0; i < g.crystals.length; i++) {
+          const c = g.crystals[i];
+          if (Math.abs(b.mesh.position.z - c.mesh.position.z) < 0.4 &&
+              Math.abs(b.mesh.position.x - c.mesh.position.x) < 0.4) {
+            scene.remove(c.mesh); g.crystals.splice(i, 1);
+            sfx("powerup"); vibrate([30, 20, 50]);
+            spawnExplosion(scene, c.mesh.position.x, 0.4, c.mesh.position.z, 0x22c55e, 8);
+            if (c.type === "multiply") {
+              const add = Math.min(10, c.value);
+              for (let j = 0; j < add; j++) {
+                const m = makeMiner(scene);
+                m.position.set((g.squad.length - 2) * 0.3, 0, 4);
+                g.squad.push(m); g.squadGroup.add(m);
+              }
+              g.miners += add;
+            } else if (c.type === "gold") {
+              g.points += c.value;
+              g.tripleShot = true; g.tripleUntil = now + 5000;
+              g.fireRate = Math.max(150, g.fireRate - 30);
+            }
             return false;
           }
         }
-        // Colisión con boss
-        if (gd.boss && Math.abs(b.mesh.position.z - gd.boss.mesh.position.z) < 2 && Math.abs(b.mesh.position.x - gd.boss.mesh.position.x) < 2) {
-          gd.boss.hp--;
+        // Hit boss
+        if (g.boss && Math.abs(b.mesh.position.z - g.boss.mesh.position.z) < 2 &&
+            Math.abs(b.mesh.position.x) < 2) {
+          g.boss.hp--; g.boss.hitFlash = 5;
           scene.remove(b.mesh);
-          if (gd.boss.hp <= 0) {
-            scene.remove(gd.boss.mesh);
-            gameOver(true);
-            gd.boss = null;
+          sfx("hit"); vibrate(10);
+          spawnExplosion(scene, b.mesh.position.x, b.mesh.position.y, b.mesh.position.z, 0xff4444, 4);
+          if (g.boss.hp <= 0) {
+            scene.remove(g.boss.mesh);
+            spawnExplosion(scene, 0, 1.5, -10, 0xff0000, 30);
+            spawnExplosion(scene, 0, 1.5, -10, 0xa855f7, 20);
+            g.boss = null; endGame(true);
           }
           return false;
         }
@@ -470,246 +494,238 @@ export default function MinerosPage() {
       });
 
       // Mover enemigos hacia el escuadrón
-      gd.enemies = gd.enemies.filter((e) => {
-        e.mesh.position.z += e.speed;
-        e.mesh.rotation.y += 0.05;
+      g.enemies = g.enemies.filter((e) => {
+        e.mesh.position.z += g.speed;
+        if (e.type === "golem") e.mesh.rotation.y += 0.04;
+        if (e.type === "barrel_red") e.mesh.rotation.x += 0.03;
+        // Colisión con escuadrón
         if (e.mesh.position.z > 3.5) {
-          // Enemigo llegó al escuadrón
-          scene.remove(e.mesh);
-          gd.miners = Math.max(0, gd.miners - 1);
-          playExplosion();
-          vibrate(50);
-          // Quitar un minero visual
-          if (squad.length > 0) {
-            const last = squad.pop()!;
-            scene.remove(last);
-          }
-          if (gd.miners <= 0) { gameOver(false); }
-          return false;
-        }
-        return true;
-      });
-
-      // Mover portales hacia el escuadrón
-      gd.portals = gd.portals.filter((p) => {
-        p.mesh.position.z += gd.speed * 1.5;
-        p.mesh.rotation.z += 0.02;
-        if (p.mesh.position.z > 3.5) {
-          // Cruzó el portal
-          if (p.isPositive) {
-            if (p.value === 2 || p.value === 3) {
-              gd.miners = Math.min(20, gd.miners * p.value);
-              // Añadir mineros visuales
-              while (squad.length < gd.miners) {
-                const m = createMiner(scene);
-                m.position.set((squad.length - 2) * 0.4, 0, 3);
-                squad.push(m);
-                squadGroup.add(m);
-              }
-              playCoin(); vibrate(40);
+          const dist = Math.abs(e.mesh.position.x - g.squadX);
+          if (dist < 0.7) {
+            // Impacto
+            if (e.type === "golem") {
+              g.miners = Math.max(0, g.miners - 1);
+              if (g.squad.length > 0) { const last = g.squad.pop()!; scene.remove(last); }
+              sfx("explode"); vibrate([50, 30, 50]);
+              spawnExplosion(scene, e.mesh.position.x, 0.4, e.mesh.position.z, 0xff4444, 6);
             } else {
-              gd.points += p.value * 10;
-              playCoin(); vibrate(20);
+              // Barril rojo: pierde 2 mineros
+              g.miners = Math.max(0, g.miners - 2);
+              for (let j = 0; j < 2 && g.squad.length > 0; j++) { const last = g.squad.pop()!; scene.remove(last); }
+              sfx("explode"); vibrate(200);
+              spawnExplosion(scene, e.mesh.position.x, 0.4, e.mesh.position.z, 0xff0000, 12);
             }
-          } else {
-            if (p.value === -25) { gd.miners = Math.max(1, Math.floor(gd.miners / 2)); }
-            else if (p.value === -10) { gd.miners = Math.max(1, gd.miners - 1); }
-            else if (p.value === 2 && !p.isPositive) { gd.miners = Math.max(1, Math.floor(gd.miners / 2)); }
-            // Quitar mineros visuales
-            while (squad.length > gd.miners) {
-              const last = squad.pop()!;
-              scene.remove(last);
-            }
-            vibrate(60);
+            scene.remove(e.mesh);
+            if (g.miners <= 0) endGame(false);
+            return false;
           }
-          scene.remove(p.mesh);
-          return false;
         }
+        if (e.mesh.position.z > 5) { scene.remove(e.mesh); return false; }
         return true;
       });
 
-      // Mover cajas
-      gd.crates = gd.crates.filter((c) => {
-        c.mesh.position.z += gd.speed;
-        c.mesh.rotation.y += 0.03;
-        if (c.mesh.position.z > 4) { scene.remove(c.mesh); return false; }
+      // Mover cristales
+      g.crystals = g.crystals.filter((c) => {
+        c.mesh.position.z += g.speed;
+        c.mesh.rotation.y += 0.05;
+        if (c.mesh.position.z > 5) { scene.remove(c.mesh); return false; }
         return true;
       });
 
-      // Spawn de entidades
-      if (!gd.bossPhase && now - gd.lastSpawn > 1200 - gd.level * 50) {
-        gd.lastSpawn = now;
-        spawnEntity(-12);
+      // Mover partículas
+      g.particles = g.particles.filter((p) => {
+        p.mesh.position.y += p.vy;
+        p.mesh.position.x += p.vx;
+        p.mesh.rotation.x += 0.1; p.mesh.rotation.z += 0.1;
+        p.life++;
+        if (p.life > p.maxLife) { scene.remove(p.mesh); return false; }
+        (p.mesh.material as THREE.MeshStandardMaterial).opacity = 1 - p.life / p.maxLife;
+        (p.mesh.material as THREE.MeshStandardMaterial).transparent = true;
+        return true;
+      });
+
+      // Spawn
+      if (!g.boss && now - g.lastSpawn > g.spawnInterval) {
+        g.lastSpawn = now; spawn();
       }
 
-      // Progreso
-      gd.progress = Math.min(100, ((now - gd.started) / 1000) * 5);
-      if (gd.progress >= 100 && !gd.bossPhase) {
-        startBoss();
+      // Subir nivel cada 20s
+      const newLevel = Math.min(10, 1 + Math.floor(g.gameTime / 20));
+      if (newLevel !== g.level) {
+        g.level = newLevel;
+        g.speed = 0.04 + g.level * 0.008;
+        g.spawnInterval = Math.max(600, 1500 - g.level * 80);
+        if (g.level === 5 && !g.boss) startBoss();
       }
 
       // Boss animation
-      if (gd.boss) {
-        gd.boss.mesh.position.z += 0.005;
-        gd.boss.mesh.rotation.y += 0.01;
+      if (g.boss) {
+        g.boss.mesh.position.z += 0.003;
+        g.boss.mesh.rotation.y += 0.008;
         // Brazos golpeando
-        const armPhase = Math.sin(now * 0.002);
-        gd.boss.mesh.children.forEach((child, i) => {
-          if (i > 6) { // brazos
-            child.rotation.z = armPhase * 0.3 * (i % 2 === 0 ? 1 : -1);
-          }
+        const armSwing = Math.sin(now * 0.003);
+        g.boss.mesh.children.forEach((child, i) => {
+          if (i > 11) child.rotation.z = armSwing * 0.3 * (i % 2 === 0 ? 1 : -1);
         });
-        // Boss llegó al escuadrón
-        if (gd.boss.mesh.position.z > 2) {
-          gd.miners = 0;
-          squad.forEach((m) => scene.remove(m));
-          squad.length = 0;
-          gameOver(false);
+        // Flash al recibir daño
+        const bossBody = g.boss.mesh.children[0] as THREE.Mesh;
+        const bossMat = bossBody.material as THREE.MeshStandardMaterial;
+        if (g.boss.hitFlash > 0) {
+          g.boss.hitFlash--;
+          bossMat.emissiveIntensity = 1.0;
+        } else {
+          bossMat.emissiveIntensity = 0.5;
+        }
+        // Boss llegó
+        if (g.boss.mesh.position.z > 2) {
+          g.miners = 0;
+          g.squad.forEach((m) => scene.remove(m)); g.squad = [];
+          endGame(false);
         }
       }
 
-      // Actualizar HUD
-      if (now % 200 < 16) {
-        setHud({ miners: gd.miners, points: gd.points, progress: Math.floor(gd.progress), level: gd.level });
-      }
+      // Triple shot expiry
+      if (g.tripleShot && now > g.tripleUntil) g.tripleShot = false;
 
-      // Avanzar nivel
-      if (gd.progress > gd.level * 10 && gd.level < 10) {
-        gd.level++;
-        gd.speed += 0.001;
+      // HUD update (throttled)
+      if (now % 200 < 16) {
+        setHud({ miners: g.miners, points: g.points, level: g.level, bossHp: g.boss ? g.boss.hp : -1 });
       }
 
       renderer.render(scene, camera);
-      animRef.current = requestAnimationFrame(animate);
+      g.animId = requestAnimationFrame(tick);
     };
-    animate();
+    tick();
 
-    // Cleanup
     return () => {
-      cancelAnimationFrame(animRef.current);
+      cancelAnimationFrame(g.animId);
       window.removeEventListener("resize", onResize);
-      renderer.domElement.removeEventListener("mousemove", onMouseMove);
-      renderer.domElement.removeEventListener("touchmove", onTouchMove);
-      if (mountRef.current?.contains(renderer.domElement)) {
-        mountRef.current.removeChild(renderer.domElement);
-      }
+      renderer.domElement.removeEventListener("mousemove", onMouse);
+      renderer.domElement.removeEventListener("touchmove", onTouch);
+      renderer.domElement.removeEventListener("touchstart", onTouch);
+      if (mount.contains(renderer.domElement)) mount.removeChild(renderer.domElement);
       renderer.dispose();
     };
-  }, [initScene, playShot, playCoin, playExplosion, playFanfare, refreshPoints]);
+  }, [refreshPoints]);
 
-  // Cleanup al desmontar
   useEffect(() => {
     return () => {
-      cancelAnimationFrame(animRef.current);
-      if (rendererRef.current) {
-        rendererRef.current.dispose();
-        if (mountRef.current?.contains(rendererRef.current.domElement)) {
-          mountRef.current?.removeChild(rendererRef.current.domElement);
-        }
-      }
+      const g = gameRef.current;
+      cancelAnimationFrame(g.animId);
+      if (g.renderer) g.renderer.dispose();
     };
   }, []);
 
   const handleDaily = async () => {
     try {
       const d = await apiFetch<{ points: number; awarded: number }>("/api/tombola/daily-bonus", { method: "POST" });
-      setPoints(d.points);
-      refreshPoints(d.points);
+      setPoints(d.points); refreshPoints(d.points);
       toast.success(`¡+${d.awarded} puntos gratis!`);
     } catch (e) { toast.error(e instanceof Error ? e.message : "Error"); }
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#0a0e1a] flex flex-col">
-      {/* HUD superior */}
+    <div className="min-h-[100dvh] bg-[#0c1322] flex flex-col">
+      {/* HUD */}
       {gameState !== "menu" && (
         <div className="flex items-center justify-between px-3 py-2 bg-black/60 z-10">
-          <button onClick={() => setGameState(gameState === "paused" ? "playing" : "paused")} className="text-white/60 text-sm">
+          <button onClick={() => setGameState(gameState === "paused" ? "playing" : "paused")} className="text-white/70 text-lg">
             {gameState === "paused" ? "▶" : "⏸"}
           </button>
-          <div className="flex-1 mx-3">
-            <div className="h-2 rounded-full bg-white/10 overflow-hidden">
-              <div className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all" style={{ width: `${hud.progress}%` }} />
-            </div>
-            <div className="text-[0.6rem] text-white/40 text-center mt-0.5">{hud.progress}% · Nivel {hud.level}</div>
+          <div className="flex-1 mx-3 flex flex-col items-center">
+            <Badge variant="outline" className="text-cyan-400 border-cyan-500/40 text-xs">Nivel {hud.level}</Badge>
           </div>
           <div className="flex items-center gap-2">
-            <Badge className="bg-cyan-600 text-white gap-1"><Pickaxe className="h-3 w-3" /> {hud.miners}</Badge>
-            <Badge className="bg-gold text-[#3a1d05] gap-1"><Zap className="h-3 w-3" /> {hud.points}</Badge>
+            <Badge className="bg-cyan-600 text-white gap-1 text-xs"><Pickaxe className="h-3 w-3" />{hud.miners}</Badge>
+            <Badge className="bg-gold text-[#3a1d05] gap-1 text-xs"><Zap className="h-3 w-3" />{hud.points}</Badge>
           </div>
         </div>
       )}
 
-      {/* Canvas 3D */}
-      <div ref={mountRef} className="flex-1 relative" style={{ minHeight: "400px" }} />
-
-      {/* Overlay: Menú */}
-      {gameState === "menu" && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/70 z-20">
-          <div className="text-center">
-            <h1 className="text-3xl font-black text-cyan-400 flex items-center gap-2">
-              <Pickaxe className="h-8 w-8" /> Brigada Minera
-            </h1>
-            <p className="text-sm text-white/60 mt-1">Fiebre del Oro 3D · Multiplica tu escuadrón · Derrota al Coloso</p>
+      {/* Barra de vida del boss */}
+      {hud.bossHp >= 0 && (
+        <div className="px-4 py-1 bg-black/50 z-10">
+          <div className="text-center text-xs font-bold text-red-500 mb-0.5">COLOSO DE LAVA</div>
+          <div className="h-3 rounded-full bg-black/40 overflow-hidden border border-red-600/40">
+            <div className="h-full bg-gradient-to-r from-red-600 to-orange-500 transition-all" style={{ width: `${(hud.bossHp / (80 + hud.level * 20)) * 100}%` }} />
           </div>
-          <Button onClick={startGame} className="h-14 px-8 text-lg font-bold bg-cyan-600 hover:bg-cyan-700">
+        </div>
+      )}
+
+      {/* Canvas */}
+      <div ref={mountRef} className="flex-1 relative touch-none" style={{ minHeight: "350px" }} />
+
+      {/* Triple shot indicator */}
+      {gameState === "playing" && (
+        <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
+          {/* Indicador sutil de carriles */}
+        </div>
+      )}
+
+      {/* Menu */}
+      {gameState === "menu" && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-5 bg-[#0c1322]/95 z-20 px-4">
+          <div className="text-center">
+            <div className="text-5xl mb-2">⛏️</div>
+            <h1 className="text-2xl font-black text-amber-400">Brigada Minera</h1>
+            <p className="text-sm text-white/50 mt-1">Fiebre del Oro 3D</p>
+          </div>
+          <div className="space-y-1.5 text-center text-xs text-white/60 max-w-xs">
+            <div>📱 Desliza ← → para moverte entre 3 carriles</div>
+            <div>🔫 Disparo automático — mata golems de roca</div>
+            <div>🟢 Cristales verdes = +mineros (multiplica)</div>
+            <div>🟡 Barriles dorados = puntos + disparo triple</div>
+            <div>🔴 ¡Esquiva los barriles rojos! (-2 mineros)</div>
+            <div>👹 Nivel 5: aparece el Coloso de Lava</div>
+          </div>
+          <Button onClick={startGame} className="h-14 px-10 text-lg font-black bg-amber-500 hover:bg-amber-600 text-black">
             ⛏️ ¡JUGAR!
           </Button>
-          <div className="text-xs text-white/40 text-center max-w-xs">
-            Desliza el dedo para mover el escuadrón · Disparo automático · Cruza portales verdes para multiplicar · Evita los rojos
-          </div>
           <div className="flex items-center gap-2">
-            <Badge className="bg-gold text-[#3a1d05] gap-1"><Zap className="h-3 w-3" /> {points} pts</Badge>
+            <Badge className="bg-gold text-[#3a1d05] gap-1"><Zap className="h-3 w-3" />{points} pts</Badge>
             {points === 0 && (
               <Button size="sm" onClick={handleDaily} className="bg-emerald-600 text-white gap-1">
                 <Gift className="h-3.5 w-3.5" /> +300
               </Button>
             )}
           </div>
-          <button onClick={() => setView("juegos")} className="text-white/40 text-sm flex items-center gap-1 mt-2">
-            <ArrowLeft className="h-4 w-4" /> Volver a Juegos
+          <button onClick={() => setView("juegos")} className="text-white/40 text-sm flex items-center gap-1">
+            <ArrowLeft className="h-4 w-4" /> Juegos
           </button>
         </div>
       )}
 
-      {/* Overlay: Pausa */}
+      {/* Pausa */}
       {gameState === "paused" && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/50 z-20">
-          <div className="text-center">
-            <div className="text-2xl font-bold text-white mb-3">Pausa</div>
-            <Button onClick={() => setGameState("playing")} className="bg-cyan-600">Continuar</Button>
-          </div>
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/60 z-20">
+          <div className="text-2xl font-bold text-white">Pausa</div>
+          <Button onClick={() => setGameState("playing")} className="bg-amber-500 text-black">▶ Continuar</Button>
         </div>
       )}
 
-      {/* Overlay: Derrota */}
+      {/* Derrota */}
       {gameState === "dead" && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/70 z-20">
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/80 z-20 px-4">
           <div className="text-5xl">💀</div>
-          <div className="text-2xl font-bold text-red-500">¡Escuadrón derrotado!</div>
-          <div className="text-sm text-white/60">Llegaste al nivel {hud.level} · {hud.points} puntos</div>
-          <Button onClick={startGame} className="bg-cyan-600">🔄 Reintentar</Button>
-          <button onClick={() => setView("juegos")} className="text-white/40 text-sm">Volver a Juegos</button>
-        </div>
-      )}
-
-      {/* Overlay: Victoria */}
-      {gameState === "won" && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/70 z-20">
-          <div className="text-5xl">🏆</div>
-          <div className="text-2xl font-bold text-gold">¡COLOSO DERROTADO!</div>
-          <div className="text-sm text-white/60">Nivel {hud.level} · {hud.miners} mineros vivos · {hud.points} puntos</div>
-          <Button onClick={startGame} className="bg-cyan-600">🔄 Jugar de nuevo</Button>
-          <button onClick={() => setView("juegos")} className="text-white/40 text-sm">Volver a Juegos</button>
-        </div>
-      )}
-
-      {/* Overlay: Boss */}
-      {gameState === "boss" && (
-        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
-          <div className="text-center">
-            <div className="text-xl font-black text-red-500 animate-pulse">⚠️ JEFE FINAL: COLOSO DE LAVA ⚠️</div>
+          <div className="text-xl font-bold text-red-500">¡Escuadrón derrotado!</div>
+          <div className="text-sm text-white/60 text-center">
+            Nivel {hud.level} · {hud.miners} mineros · {hud.points} pts
           </div>
+          <Button onClick={startGame} className="bg-amber-500 text-black">🔄 Reintentar</Button>
+          <button onClick={() => setView("juegos")} className="text-white/40 text-sm">← Juegos</button>
+        </div>
+      )}
+
+      {/* Victoria */}
+      {gameState === "won" && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/80 z-20 px-4">
+          <div className="text-5xl">🏆</div>
+          <div className="text-xl font-bold text-gold">¡COLOSO DERROTADO!</div>
+          <div className="text-sm text-white/60 text-center">
+            Nivel {hud.level} · {hud.miners} mineros vivos · {hud.points} pts
+          </div>
+          <Button onClick={startGame} className="bg-amber-500 text-black">🔄 Jugar de nuevo</Button>
+          <button onClick={() => setView("juegos")} className="text-white/40 text-sm">← Juegos</button>
         </div>
       )}
     </div>
