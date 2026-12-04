@@ -59,6 +59,7 @@ model User {
   factory           Factory?             // La Fábrica Loca
   metropoliPlayers  MetropoliPlayer[]    // Metrópoli Express
   minerRuns         MinerRun[]           // Brigada Minera
+  nebulaRuns        NebulaRun[]          // Nebula Strike
 
   @@index([role])
 }
@@ -529,6 +530,26 @@ model MinerRun {
   squadSurvived Int     @default(1) // mineros vivos al final
   bossDefeated Boolean  @default(false) // si venció al Coloso
   pointsEarned Int      @default(0) // puntos ganados en esta run
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  NEBULA STRIKE — Tower Defense orbital 3D (Three.js).
+//  Defiende tu planeta de oleadas de naves enemigas colocando torres de energía.
+//  Reutiliza User.points. NebulaRun guarda el historial de partidas.
+// =============================================================================
+
+model NebulaRun {
+  id           String   @id @default(cuid())
+  userId       String
+  waveReached   Int      @default(0) // oleada máxima alcanzada
+  towersBuilt  Int      @default(0) // torres construidas
+  enemiesKilled Int     @default(0) // enemigos destruidos
+  pointsEarned Int      @default(0) // puntos ganados
   createdAt    DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)

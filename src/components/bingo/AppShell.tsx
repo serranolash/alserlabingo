@@ -19,6 +19,7 @@ import { MetropoliView } from "@/components/metropoli/MetropoliView";
 import dynamic from "next/dynamic";
 
 const MinerosGame = dynamic(() => import("@/app/mineros/page"), { ssr: false });
+const NebulaGame = dynamic(() => import("@/app/nebula/page"), { ssr: false });
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -85,6 +86,7 @@ export function AppShell() {
         {view === "fabrica" && <FactoryView />}
         {view === "metropoli" && <MetropoliView />}
         {view === "mineros" && <MinerosGame />}
+        {view === "nebula" && <NebulaGame />}
       </main>
       <BottomNav />
     </div>

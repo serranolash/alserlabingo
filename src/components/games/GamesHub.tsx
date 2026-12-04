@@ -2,7 +2,7 @@
 // GamesHub — sala de juegos recreativos. Unifica Tómbola, Cohete, Fábrica y Metrópoli
 // en un solo acceso desde el BottomNav. Cada juego es una tarjeta con banner.
 import { useApp, type AppView } from "@/lib/store";
-import { ArrowLeft, Factory, Flame, Pickaxe, Rocket, Building2, Zap } from "lucide-react";
+import { ArrowLeft, Factory, Flame, Pickaxe, Rocket, Building2, Globe, Zap } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 
 interface GameCard {
@@ -61,6 +61,15 @@ const GAMES: GameCard[] = [
     gradient: "from-amber-600/20 to-orange-600/20",
     borderColor: "border-amber-500/40",
   },
+  {
+    view: "nebula",
+    title: "Nebula Strike 3D",
+    desc: "Tower Defense orbital · Defiende tu planeta · Oleadas infinitas",
+    emoji: "🪐",
+    icon: <Globe className="h-6 w-6" />,
+    gradient: "from-cyan-600/20 to-blue-600/20",
+    borderColor: "border-cyan-500/40",
+  },
 ];
 
 export function GamesHub() {
@@ -82,7 +91,7 @@ export function GamesHub() {
 
         <div className="text-center">
           <h1 className="text-2xl font-black text-gold">🎮 Juegos Recreativos</h1>
-          <p className="text-xs text-muted-foreground">Juega GRATIS con puntos · 5 juegos disponibles</p>
+          <p className="text-xs text-muted-foreground">Juega GRATIS con puntos · 6 juegos disponibles</p>
         </div>
 
         {/* Grid de juegos */}
