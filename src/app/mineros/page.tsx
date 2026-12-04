@@ -230,16 +230,23 @@ export default function MinerosPage() {
     }
 
     initAudio();
-    const W = mount.clientWidth; const H = mount.clientHeight;
+    const W = mount.clientWidth || 400; const H = mount.clientHeight || 600;
+    if (W < 10 || H < 10) {
+      // El div aún no tiene dimensiones — reintentar tras un frame
+      requestAnimationFrame(() => { (window as never as { __retryMineros?: () => void }).__retryMineros?.(); });
+      return;
+    }
 
     // Escena
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0c1322);
-    scene.fog = new THREE.Fog(0x0c1322, 10, 30);
+    scene.fog = new THREE.Fog(0x0c1322, 12, 35);
     g.scene = scene;
 
-    const camera = new THREE.PerspectiveCamera(55, W / H, 0.1, 100);
-    camera.position.set(0, 5, 7); camera.lookAt(0, 0.5, -3);
+    // Cámara: más alta y atrás para ver el puente completo + mineros
+    const camera = new THREE.PerspectiveCamera(60, W / H, 0.1, 100);
+    camera.position.set(0, 6, 9);
+    camera.lookAt(0, 0.5, -2);
     g.camera = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -267,22 +274,22 @@ export default function MinerosPage() {
 
     // Puente (camino)
     const bridge = new THREE.Mesh(
-      new THREE.PlaneGeometry(5, 40),
+      new THREE.PlaneGeometry(5, 45),
       new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.85 }),
     );
-    bridge.rotation.x = -Math.PI / 2; bridge.position.z = -15;
+    bridge.rotation.x = -Math.PI / 2; bridge.position.z = -17;
     bridge.receiveShadow = true; scene.add(bridge);
     // Líneas de carril
     [-0.75, 0.75].forEach((x) => {
-      const line = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 40),
+      const line = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 45),
         new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xf59e0b, emissiveIntensity: 0.3 }));
-      line.rotation.x = -Math.PI / 2; line.position.set(x, 0.01, -15); scene.add(line);
+      line.rotation.x = -Math.PI / 2; line.position.set(x, 0.01, -17); scene.add(line);
     });
     // Barandas
     [-2.5, 2.5].forEach((x) => {
-      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.4, 40),
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.4, 45),
         new THREE.MeshStandardMaterial({ color: 0x4a5568, metalness: 0.7, roughness: 0.3 }));
-      rail.position.set(x, 0.2, -15); scene.add(rail);
+      rail.position.set(x, 0.2, -17); scene.add(rail);
     });
     // Estrellas fondo
     for (let i = 0; i < 50; i++) {
@@ -299,12 +306,12 @@ export default function MinerosPage() {
     g.enemies = []; g.crystals = []; g.bullets = []; g.particles = [];
     g.boss = null; g.lastSpawn = 0; g.spawnInterval = 1500; g.speed = 0.04; g.gameTime = 0;
 
-    // Escuadrón
+    // Mineros en z=5 (más cerca de la cámara que antes, visibles)
     g.squad = [];
     g.squadGroup = new THREE.Group();
     for (let i = 0; i < 3; i++) {
       const m = makeMiner(scene);
-      m.position.set((i - 1) * 0.35, 0, 4);
+      m.position.set((i - 1) * 0.35, 0, 5);
       g.squad.push(m); g.squadGroup.add(m);
     }
     scene.add(g.squadGroup);
@@ -312,19 +319,28 @@ export default function MinerosPage() {
     setGameState("playing");
     setHud({ miners: 3, points: 0, level: 1, bossHp: -1 });
 
-    // Input
+    // Input — pointer events (funciona mouse + touch) sobre todo el contenedor
     const onMove = (clientX: number) => {
       const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width === 0) return;
       const normalized = (clientX - rect.left) / rect.width;
       const lane = normalized < 0.33 ? 0 : normalized > 0.66 ? 2 : 1;
       g.currentLane = lane; g.targetX = LANES[lane];
     };
     g.onMove = onMove;
-    const onMouse = (e: MouseEvent) => onMove(e.clientX);
-    const onTouch = (e: TouchEvent) => { if (e.touches[0]) onMove(e.touches[0].clientX); };
-    renderer.domElement.addEventListener("mousemove", onMouse);
-    renderer.domElement.addEventListener("touchmove", onTouch, { passive: true });
-    renderer.domElement.addEventListener("touchstart", onTouch, { passive: true });
+
+    // Usar pointerdown + pointermove (unifica mouse + touch en un solo evento)
+    const onPointerDown = (e: PointerEvent) => { onMove(e.clientX); };
+    const onPointerMove = (e: PointerEvent) => { if (e.pressure > 0 || e.buttons > 0 || e.pointerType === "touch") onMove(e.clientX); };
+    renderer.domElement.style.touchAction = "none";
+    renderer.domElement.addEventListener("pointerdown", onPointerDown);
+    renderer.domElement.addEventListener("pointermove", onPointerMove);
+
+    // Fallback touch específico para móviles
+    const onTouchStart = (e: TouchEvent) => { if (e.touches[0]) onMove(e.touches[0].clientX); };
+    const onTouchMove = (e: TouchEvent) => { if (e.touches[0]) { onMove(e.touches[0].clientX); e.preventDefault(); } };
+    renderer.domElement.addEventListener("touchstart", onTouchStart, { passive: false });
+    renderer.domElement.addEventListener("touchmove", onTouchMove, { passive: false });
 
     const onResize = () => {
       const w = mount.clientWidth; const h = mount.clientHeight;
@@ -499,7 +515,7 @@ export default function MinerosPage() {
         if (e.type === "golem") e.mesh.rotation.y += 0.04;
         if (e.type === "barrel_red") e.mesh.rotation.x += 0.03;
         // Colisión con escuadrón
-        if (e.mesh.position.z > 3.5) {
+        if (e.mesh.position.z > 4.5) {
           const dist = Math.abs(e.mesh.position.x - g.squadX);
           if (dist < 0.7) {
             // Impacto
@@ -520,7 +536,7 @@ export default function MinerosPage() {
             return false;
           }
         }
-        if (e.mesh.position.z > 5) { scene.remove(e.mesh); return false; }
+        if (e.mesh.position.z > 6) { scene.remove(e.mesh); return false; }
         return true;
       });
 
@@ -528,7 +544,7 @@ export default function MinerosPage() {
       g.crystals = g.crystals.filter((c) => {
         c.mesh.position.z += g.speed;
         c.mesh.rotation.y += 0.05;
-        if (c.mesh.position.z > 5) { scene.remove(c.mesh); return false; }
+        if (c.mesh.position.z > 6) { scene.remove(c.mesh); return false; }
         return true;
       });
 
@@ -577,7 +593,7 @@ export default function MinerosPage() {
           bossMat.emissiveIntensity = 0.5;
         }
         // Boss llegó
-        if (g.boss.mesh.position.z > 2) {
+        if (g.boss.mesh.position.z > 3) {
           g.miners = 0;
           g.squad.forEach((m) => scene.remove(m)); g.squad = [];
           endGame(false);
@@ -600,13 +616,20 @@ export default function MinerosPage() {
     return () => {
       cancelAnimationFrame(g.animId);
       window.removeEventListener("resize", onResize);
-      renderer.domElement.removeEventListener("mousemove", onMouse);
-      renderer.domElement.removeEventListener("touchmove", onTouch);
-      renderer.domElement.removeEventListener("touchstart", onTouch);
+      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      renderer.domElement.removeEventListener("pointermove", onPointerMove);
+      renderer.domElement.removeEventListener("touchstart", onTouchStart);
+      renderer.domElement.removeEventListener("touchmove", onTouchMove);
       if (mount.contains(renderer.domElement)) mount.removeChild(renderer.domElement);
       renderer.dispose();
     };
   }, [refreshPoints]);
+
+  // Registrar startGame en window para el retry automático
+  useEffect(() => {
+    (window as never as { __retryMineros?: () => void }).__retryMineros = startGame;
+    return () => { delete (window as never as { __retryMineros?: () => void }).__retryMineros; };
+  }, [startGame]);
 
   useEffect(() => {
     return () => {
@@ -653,7 +676,7 @@ export default function MinerosPage() {
       )}
 
       {/* Canvas */}
-      <div ref={mountRef} className="flex-1 relative touch-none" style={{ minHeight: "350px" }} />
+      <div ref={mountRef} className="flex-1 relative" style={{ minHeight: "400px", touchAction: "none" }} />
 
       {/* Triple shot indicator */}
       {gameState === "playing" && (
