@@ -319,7 +319,7 @@ export default function MinerosPage() {
     setGameState("playing");
     setHud({ miners: 3, points: 0, level: 1, bossHp: -1 });
 
-    // Input — pointer events (funciona mouse + touch) sobre todo el contenedor
+    // Input — SIMPLIFICADO: mousemove (PC, sin clic) + touchmove (móvil)
     const onMove = (clientX: number) => {
       const rect = renderer.domElement.getBoundingClientRect();
       if (rect.width === 0) return;
@@ -329,16 +329,20 @@ export default function MinerosPage() {
     };
     g.onMove = onMove;
 
-    // Usar pointerdown + pointermove (unifica mouse + touch en un solo evento)
-    const onPointerDown = (e: PointerEvent) => { onMove(e.clientX); };
-    const onPointerMove = (e: PointerEvent) => { if (e.pressure > 0 || e.buttons > 0 || e.pointerType === "touch") onMove(e.clientX); };
-    renderer.domElement.style.touchAction = "none";
-    renderer.domElement.addEventListener("pointerdown", onPointerDown);
-    renderer.domElement.addEventListener("pointermove", onPointerMove);
+    // PC: mousemove SIN necesidad de click (solo mover el mouse)
+    const onMouseMove = (e: MouseEvent) => onMove(e.clientX);
+    // PC: click también mueve
+    const onMouseClick = (e: MouseEvent) => onMove(e.clientX);
 
-    // Fallback touch específico para móviles
+    // Móvil: touch sin preventDefault global (solo en el canvas)
     const onTouchStart = (e: TouchEvent) => { if (e.touches[0]) onMove(e.touches[0].clientX); };
-    const onTouchMove = (e: TouchEvent) => { if (e.touches[0]) { onMove(e.touches[0].clientX); e.preventDefault(); } };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches[0]) { onMove(e.touches[0].clientX); e.preventDefault(); }
+    };
+
+    renderer.domElement.style.touchAction = "none";
+    renderer.domElement.addEventListener("mousemove", onMouseMove);
+    renderer.domElement.addEventListener("mousedown", onMouseClick);
     renderer.domElement.addEventListener("touchstart", onTouchStart, { passive: false });
     renderer.domElement.addEventListener("touchmove", onTouchMove, { passive: false });
 
@@ -616,8 +620,8 @@ export default function MinerosPage() {
     return () => {
       cancelAnimationFrame(g.animId);
       window.removeEventListener("resize", onResize);
-      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
-      renderer.domElement.removeEventListener("pointermove", onPointerMove);
+      renderer.domElement.removeEventListener("mousemove", onMouseMove);
+      renderer.domElement.removeEventListener("mousedown", onMouseClick);
       renderer.domElement.removeEventListener("touchstart", onTouchStart);
       renderer.domElement.removeEventListener("touchmove", onTouchMove);
       if (mount.contains(renderer.domElement)) mount.removeChild(renderer.domElement);
@@ -648,7 +652,7 @@ export default function MinerosPage() {
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#0c1322] flex flex-col">
+    <div className="bg-[#0c1322] flex flex-col" style={{ minHeight: "100dvh" }}>
       {/* HUD */}
       {gameState !== "menu" && (
         <div className="flex items-center justify-between px-3 py-2 bg-black/60 z-10">
@@ -675,8 +679,8 @@ export default function MinerosPage() {
         </div>
       )}
 
-      {/* Canvas */}
-      <div ref={mountRef} className="flex-1 relative" style={{ minHeight: "400px", touchAction: "none" }} />
+      {/* Canvas — altura garantizada para móvil y PC */}
+      <div ref={mountRef} className="relative" style={{ width: "100%", height: "calc(100dvh - 50px)", touchAction: "none", minHeight: "400px" }} />
 
       {/* Triple shot indicator */}
       {gameState === "playing" && (
